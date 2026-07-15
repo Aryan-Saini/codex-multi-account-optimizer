@@ -16,6 +16,7 @@ Weights below are deliberately simple named constants — tweak away.
 
 import json
 import os
+import random
 import sys
 import threading
 import time
@@ -36,6 +37,14 @@ from datetime import datetime, timezone
 #                         beat 90% left resetting in 6d (0.6).
 # CREDIT_WINDOW_VALUE     A reset credit refills one full window, so it is 100
 #                         percentage points at risk at its expires_at deadline.
+#                         NOTE: redeeming a credit actually zeroes BOTH windows
+#                         (the 5h AND the weekly), not just one. We still value it
+#                         as ONE budget window here on purpose: the weekly refill
+#                         is the perishable capacity you're racing to bank; the 5h
+#                         refill is a short-lived feasibility bonus, not extra
+#                         weekly budget, so double-counting it would overrate
+#                         credits. (redeem/auto-redeem logic must not assume only
+#                         one window resets — see consume_credit.)
 # CREDIT_FILL_BUFFER_H    To redeem a credit usefully the window must be full
 #                         first, so a credit's effective deadline is expires_at
 #                         minus this many hours of burn time. Net effect: 30%
@@ -67,10 +76,14 @@ CREDIT_BANK_TIEBREAK = 0.1
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 TOKEN_URL = "https://auth.openai.com/oauth/token"
 API_BASE = "https://chatgpt.com/backend-api"
+# Terminal refresh errors: the refresh-token family is dead, the account needs a
+# full interactive re-login, and (critically) we must STOP refreshing sibling
+# accounts this run — same-IP bursts of failing refreshes look like abuse.
 TERMINAL_REFRESH_ERRORS = {
     "refresh_token_expired",
     "refresh_token_reused",
     "refresh_token_invalidated",
+    "invalid_grant",
 }
 
 CDX_HOME = os.path.expanduser("~/.cdx")
@@ -78,6 +91,28 @@ ACCOUNTS_DIR = os.path.join(CDX_HOME, "accounts")
 ACTIVE_FILE = os.path.join(CDX_HOME, "active")
 CONFIG_FILE = os.path.join(CDX_HOME, "config.json")
 CACHE_FILE = os.path.join(CDX_HOME, "cache.json")
+LOCKS_DIR = os.path.join(CDX_HOME, "locks")
+# Live codex auth. `cdx` execs codex, which rotates the refresh token mid-session
+# and writes it here — so this file is often NEWER than the slot it came from.
+CODEX_AUTH = os.path.expanduser("~/.codex/auth.json")
+
+# ---------------------------------------------------------------------------
+# Concurrency / anti-abuse tunables
+#
+# LOCK_WAIT_S       Max time to wait for another process's per-account refresh
+#                   lock before proceeding anyway (never hang a `pick`).
+# LOCK_SPIN_S       Poll interval while waiting for the lock.
+# LOCK_STALE_S      A lockfile older than this (or whose pid is dead) is broken.
+# POLL_STAGGER_S    Base delay between starting each account's fetch thread, so N
+#                   accounts don't hit the API from one IP in the same second
+#                   (a pattern that has triggered OAuth revocations in the wild).
+# POLL_JITTER_S     Extra uniform-random 0..this added per account to de-pattern.
+# ---------------------------------------------------------------------------
+LOCK_WAIT_S = 3.0
+LOCK_SPIN_S = 0.025
+LOCK_STALE_S = 30
+POLL_STAGGER_S = 0.30
+POLL_JITTER_S = 0.15
 
 DEFAULT_CONFIG = {
     "expiring_credit_days": 7,   # credits expiring within this many days = urgent
@@ -182,6 +217,154 @@ def jwt_payload(token):
         return {}
 
 
+def _iso_ts(iso):
+    """ISO-8601 string -> epoch seconds (float), or None."""
+    if not iso:
+        return None
+    try:
+        return datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def auth_is_newer(a, a_path, b, b_path):
+    """True if auth dict `a` is strictly newer than `b`.
+
+    Precedence (most authoritative first): compare `last_refresh` when BOTH have
+    it, else the access_token JWT `iat` claim when both have it, else file mtime.
+    """
+    at, bt = a.get("last_refresh"), b.get("last_refresh")
+    if at and bt:
+        return (_iso_ts(at) or 0) > (_iso_ts(bt) or 0)
+    ai = jwt_payload(a.get("tokens", {}).get("access_token", "")).get("iat")
+    bi = jwt_payload(b.get("tokens", {}).get("access_token", "")).get("iat")
+    if ai and bi:
+        try:
+            return float(ai) > float(bi)
+        except (TypeError, ValueError):
+            pass
+    try:
+        return os.path.getmtime(a_path) > os.path.getmtime(b_path)
+    except OSError:
+        return False
+
+
+def token_identity(auth):
+    """Per-USER identity for an auth dict: the JWT `sub` claim.
+
+    IMPORTANT: tokens.account_id is the ChatGPT *workspace* id and is SHARED across
+    every member of a Team/Enterprise account — matching on it would happily copy
+    one member's tokens into another member's slot and brick both. The `sub` claim
+    (present in both access_token and id_token) is unique per user, and the refresh
+    token family is per-user, so `sub` is the correct identity. Falls back to email.
+    """
+    tokens = auth.get("tokens", {}) if isinstance(auth, dict) else {}
+    for tok in (tokens.get("access_token"), tokens.get("id_token")):
+        sub = jwt_payload(tok or "").get("sub")
+        if sub:
+            return "sub:" + str(sub)
+    email = jwt_payload(tokens.get("id_token") or "").get("email")
+    return ("email:" + str(email)) if email else None
+
+
+def reconcile_live_auth(acct):
+    """Adopt ~/.codex/auth.json into the slot when it's the SAME user and newer.
+
+    `cdx` execs codex, so the refresh token codex rotates during a session is only
+    ever written to ~/.codex/auth.json — it never gets copied back to the slot.
+    Refreshing the now-stale slot token would return refresh_token_reused and BRICK
+    the account. So before we touch the slot, pull the live file in first — but only
+    when the JWT `sub` matches (NOT account_id, which is shared across a team), so we
+    never cross-contaminate accounts.
+    """
+    live = load_json(CODEX_AUTH, None)
+    if not isinstance(live, dict):
+        return
+    slot = load_json(acct.auth_path, None)
+    if not isinstance(slot, dict):
+        return
+    lid = token_identity(live)
+    sid = token_identity(slot)
+    if not lid or lid != sid:
+        return
+    if auth_is_newer(live, CODEX_AUTH, slot, acct.auth_path):
+        atomic_write_json(acct.auth_path, live)
+        os.chmod(acct.auth_path, 0o600)
+
+
+class AccountLock:
+    """Best-effort per-account file lock around a token refresh.
+
+    O_CREAT|O_EXCL creation is the mutex; the file holds "pid timestamp". Waits up
+    to LOCK_WAIT_S (spinning), breaks locks older than LOCK_STALE_S or whose pid is
+    gone, and — crucially — if it can't acquire in time it proceeds WITHOUT the lock
+    (a `pick` must never hang) and won't delete a lock it doesn't own.
+    """
+
+    def __init__(self, email):
+        self.path = os.path.join(LOCKS_DIR, email.replace("/", "_") + ".lock")
+        self.fd = None
+        self.held = False
+
+    def _stale(self):
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return False
+        if time.time() - st.st_mtime > LOCK_STALE_S:
+            return True
+        try:
+            with open(self.path) as f:
+                pid = int(f.read().split()[0])
+        except (OSError, ValueError, IndexError):
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        return False
+
+    def __enter__(self):
+        try:
+            os.makedirs(LOCKS_DIR, exist_ok=True)
+        except OSError:
+            return self
+        deadline = time.time() + LOCK_WAIT_S
+        while True:
+            try:
+                self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.write(self.fd, ("%d %f" % (os.getpid(), time.time())).encode())
+                self.held = True
+                return self
+            except FileExistsError:
+                if self._stale():
+                    try:
+                        os.unlink(self.path)
+                    except OSError:
+                        pass
+                    continue
+                if time.time() >= deadline:
+                    return self  # give up waiting; proceed unlocked
+                time.sleep(LOCK_SPIN_S)
+            except OSError:
+                return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+        if self.held:
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Per-account fetch: refresh token if needed, then usage + credits
 # ---------------------------------------------------------------------------
@@ -207,8 +390,21 @@ class Account:
         return d.get("tokens", {}).get("access_token", "")
 
 
-def refresh_token(acct, cache_entry):
-    """Refresh and atomically write back rotated tokens. Returns new access token or None."""
+COOLDOWN_MSG = "refresh skipped (another account was just invalidated — cooling down)"
+
+
+def refresh_token(acct, cache_entry, invalidated=None):
+    """Refresh and atomically write back rotated tokens. Returns new access token or None.
+
+    Guarded by a per-account lock and a cross-account `invalidated` Event: if any
+    sibling account just returned a terminal refresh error, we do NOT start another
+    refresh this run (no same-IP failure cascade). NOTE: the refresh POST body
+    carries client_id + grant_type + refresh_token only — deliberately NO `scope`
+    (sending scope on a refresh grant can re-scope and invalidate sibling families).
+    """
+    if invalidated is not None and invalidated.is_set():
+        acct.error = COOLDOWN_MSG
+        return None
     earliest = cache_entry.get("earliest_refresh_at")
     if earliest:
         try:
@@ -223,20 +419,43 @@ def refresh_token(acct, cache_entry):
         acct.needs_relogin = True
         acct.error = "no refresh token — needs `cdx relogin`"
         return None
-    status, resp = http_json(TOKEN_URL, method="POST", payload={
-        "client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": rt})
-    if status == 200 and resp and resp.get("access_token"):
-        auth["tokens"]["access_token"] = resp["access_token"]
-        if resp.get("refresh_token"):   # ROTATES every refresh — must write back
-            auth["tokens"]["refresh_token"] = resp["refresh_token"]
-        if resp.get("id_token"):
-            auth["tokens"]["id_token"] = resp["id_token"]
-        auth["last_refresh"] = now_utc().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        atomic_write_json(acct.auth_path, auth)
-        os.chmod(acct.auth_path, 0o600)
-        if resp.get("earliest_refresh_at"):
-            cache_entry["earliest_refresh_at"] = resp["earliest_refresh_at"]
-        return resp["access_token"]
+
+    with AccountLock(acct.email):
+        # Re-check under the lock: state (and the invalidated flag) may have moved
+        # while we waited. Adopt any newer live token before consuming our rt.
+        if invalidated is not None and invalidated.is_set():
+            acct.error = COOLDOWN_MSG
+            return None
+        reconcile_live_auth(acct)
+        auth = load_json(acct.auth_path, None) or auth
+        rt = auth.get("tokens", {}).get("refresh_token", rt)
+        status, resp = http_json(TOKEN_URL, method="POST", payload={
+            "client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": rt})
+        if status == 200 and resp and resp.get("access_token"):
+            # Re-read the slot from disk: a concurrent refresh (another process or a
+            # live-codex writeback) may have landed a NEWER token while we were
+            # in-flight. Never clobber it — keep whichever refresh_token is strictly
+            # newer by last_refresh.
+            new_last = now_utc().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            disk = load_json(acct.auth_path, None)
+            merged = disk if isinstance(disk, dict) else auth
+            merged.setdefault("tokens", {})
+            disk_last = merged.get("last_refresh")
+            disk_wins = bool(disk_last and (_iso_ts(disk_last) or 0) >= (_iso_ts(new_last) or 0))
+            if not disk_wins:
+                merged["tokens"]["access_token"] = resp["access_token"]
+                if resp.get("id_token"):
+                    merged["tokens"]["id_token"] = resp["id_token"]
+                if resp.get("refresh_token"):   # ROTATES every refresh — write back.
+                    merged["tokens"]["refresh_token"] = resp["refresh_token"]
+                # else: response omitted refresh_token -> KEEP the existing one.
+                merged["last_refresh"] = new_last
+                atomic_write_json(acct.auth_path, merged)
+                os.chmod(acct.auth_path, 0o600)
+            if resp.get("earliest_refresh_at"):
+                cache_entry["earliest_refresh_at"] = resp["earliest_refresh_at"]
+            return merged["tokens"].get("access_token") if disk_wins else resp["access_token"]
+
     code = ""
     if isinstance(resp, dict):
         e = resp.get("error")
@@ -244,12 +463,14 @@ def refresh_token(acct, cache_entry):
     if code in TERMINAL_REFRESH_ERRORS:
         acct.needs_relogin = True
         acct.error = "%s — needs `cdx relogin %s`" % (code, acct.email)
+        if invalidated is not None:
+            invalidated.set()  # stop starting refreshes for other accounts this run
     else:
         acct.error = "token refresh failed (%s %s)" % (status, code or "transient")
     return None
 
 
-def fetch_account(acct, cache, cfg):
+def fetch_account(acct, cache, cfg, invalidated=None):
     """Fills acct.usage / acct.credits / errors. Uses + updates cache[email]."""
     entry = cache.setdefault(acct.email, {})
     fresh = time.time() - entry.get("fetched_at", 0) < cfg["cache_seconds"]
@@ -258,10 +479,14 @@ def fetch_account(acct, cache, cfg):
         acct.credits = entry.get("credits", [])
         return
 
+    # Adopt any newer live codex token BEFORE deciding whether to refresh, so we
+    # never refresh (and brick) a slot that codex has already rotated past.
+    reconcile_live_auth(acct)
+
     token = acct.access_token()
     exp = jwt_payload(token).get("exp", 0) if token else 0
     if not token or exp - time.time() < 300:
-        token = refresh_token(acct, entry)
+        token = refresh_token(acct, entry, invalidated)
     if not token:
         acct.error = acct.error or "no usable access token"
         return
@@ -269,7 +494,7 @@ def fetch_account(acct, cache, cfg):
     try:
         status, usage = http_json(API_BASE + "/wham/usage", token=token)
         if status == 401:  # stale token mid-flow: force refresh, retry once
-            token = refresh_token(acct, entry)
+            token = refresh_token(acct, entry, invalidated)
             if not token:
                 return
             status, usage = http_json(API_BASE + "/wham/usage", token=token)
@@ -465,10 +690,17 @@ def gather(cfg):
     if not isinstance(cache, dict):
         cache = {}
     # Daemon threads so a hung request can never hold the process past the deadline.
+    # A shared Event lets the first terminal refresh error stop further refreshes.
+    invalidated = threading.Event()
     deadline = time.time() + OVERALL_DEADLINE
-    threads = [(threading.Thread(target=fetch_account, args=(a, cache, cfg), daemon=True), a)
+    threads = [(threading.Thread(target=fetch_account, args=(a, cache, cfg, invalidated),
+                                 daemon=True), a)
                for a in accounts]
-    for t, _ in threads:
+    # Stagger thread starts so N accounts don't fetch from one IP in the same second
+    # (same-second parallel bursts have triggered OAuth revocations in the wild).
+    for i, (t, _) in enumerate(threads):
+        if i:
+            time.sleep(POLL_STAGGER_S + random.uniform(0, POLL_JITTER_S))
         t.start()
     for t, a in threads:
         t.join(max(0.0, deadline - time.time()))
@@ -515,15 +747,32 @@ def maybe_redeem(acct, cfg):
                     return False
         except OSError:
             return False  # no TTY → treat as never
-    return consume_credit(acct) is True
+    return consume_credit(acct, cfg) is True
 
 
-def consume_credit(acct):
-    """Consume the earliest-expiring available credit. True on reset."""
+# Distinct, human-readable outcomes for the consume endpoint's response codes.
+# A successful `reset` clears BOTH the 5h and the weekly window (see
+# CREDIT_WINDOW_VALUE note) — nothing downstream may assume only one resets.
+REDEEM_MESSAGES = {
+    "reset": "reset — both the 5h and weekly windows were cleared",
+    "already_redeemed": "already redeemed (this credit was used before; no change)",
+    "no_credit": "no redeemable credit found for that credit_id",
+    "nothing_to_reset": "nothing to reset — windows are already full",
+}
+
+
+def consume_credit(acct, cfg=None):
+    """Consume the earliest-expiring available credit. True on reset.
+
+    acct.credits is kept sorted by expires_at ascending, so credits[0] is the
+    earliest-expiring — that's the credit_id we redeem. Sends a fresh uuid4
+    redeem_request_id each call (idempotency key). On a successful reset we refetch
+    usage so callers see the real, post-redeem state.
+    """
     token = acct.access_token()
     if not token or not acct.credits:
         return False
-    credit = acct.credits[0]
+    credit = acct.credits[0]  # earliest-expiring
     try:
         status, resp = http_json(API_BASE + "/wham/rate-limit-reset-credits/consume",
                                  method="POST", token=token,
@@ -533,14 +782,26 @@ def consume_credit(acct):
         err("cdx-optimizer: redeem failed: %s" % e)
         return False
     code = (resp or {}).get("code")
-    err("cdx-optimizer: redeem %s → %s (windows_reset=%s)" % (
-        acct.email, code, (resp or {}).get("windows_reset")))
-    # Invalidate cache so next pick refetches real state
+    detail = REDEEM_MESSAGES.get(code, "%s (HTTP %s)" % (code or "unknown", status))
+    err("cdx-optimizer: redeem %s → %s" % (acct.email, detail))
+    ok = status == 200 and code == "reset"
+
+    # Invalidate cache so next pick refetches real state.
     cache = load_json(CACHE_FILE, {})
-    if isinstance(cache, dict) and acct.email in cache:
-        cache[acct.email].pop("fetched_at", None)
-        atomic_write_json(CACHE_FILE, cache)
-    return status == 200 and code == "reset"
+    if not isinstance(cache, dict):
+        cache = {}
+    cache.setdefault(acct.email, {}).pop("fetched_at", None)
+    atomic_write_json(CACHE_FILE, cache)
+
+    # After a successful redeem, refetch usage now so BOTH freshly-reset windows
+    # are reflected immediately (not left to a later run).
+    if ok:
+        try:
+            fetch_account(acct, cache, cfg or load_config())
+            atomic_write_json(CACHE_FILE, cache)
+        except OSError:
+            pass
+    return ok
 
 
 # ---------------------------------------------------------------------------
@@ -657,8 +918,9 @@ def cmd_redeem(args):
         if ans.strip().lower() not in ("y", "yes"):
             print("Aborted.")
             return
-    ok = consume_credit(acct)
-    print("Redeemed — rate-limit windows reset." if ok else "Redeem did not reset anything.")
+    ok = consume_credit(acct, cfg)
+    print("Redeemed — both 5h and weekly rate-limit windows reset." if ok
+          else "Redeem did not reset anything.")
     if not ok:
         sys.exit(1)
 

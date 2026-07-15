@@ -98,6 +98,65 @@ get_active() {
     fi
 }
 
+# Before overwriting ~/.codex/auth.json with a DIFFERENT account, save the live
+# auth.json back into the CURRENT active account's slot. Codex rotates its refresh
+# token mid-session and writes it only to ~/.codex/auth.json, so without this the
+# slot goes stale and the next optimizer refresh bricks the account. Guarded: only
+# write back when the live token's JWT `sub` (unique per user) matches that slot's
+# `sub` — NOT account_id, which is shared across every member of a Team account and
+# would cross-contaminate slots. Mirrors codex-account-switcher's
+# writebackCurrentAccount. Any parse failure -> skip silently.
+writeback_current_account() {
+    [[ -f "$CODEX_AUTH" ]] || return 0
+    local active
+    active=$(get_active)
+    [[ -n "$active" ]] || return 0
+    local slot="$CDX_DIR/$active/auth.json"
+    [[ -f "$slot" ]] || return 0
+    python3 - "$CODEX_AUTH" "$slot" <<'PY' 2>/dev/null || true
+import json, os, sys, tempfile, base64
+def jwt(t):
+    try:
+        p = (t or "").split(".")[1]; p += "=" * (-len(p) % 4)
+        return json.loads(base64.urlsafe_b64decode(p))
+    except Exception:
+        return {}
+def identity(auth):
+    tk = auth.get("tokens", {})
+    for tok in (tk.get("access_token"), tk.get("id_token")):
+        sub = jwt(tok).get("sub")
+        if sub:
+            return "sub:" + str(sub)
+    email = jwt(tk.get("id_token")).get("email")
+    return ("email:" + str(email)) if email else None
+live_path, slot_path = sys.argv[1], sys.argv[2]
+try:
+    with open(live_path) as f:
+        live = json.load(f)
+    with open(slot_path) as f:
+        slot = json.load(f)
+except Exception:
+    sys.exit(0)
+lid = identity(live)
+sid = identity(slot)
+if not lid or lid != sid:
+    sys.exit(0)  # different/unknown user — never cross-contaminate
+d = os.path.dirname(slot_path) or "."
+fd, tmp = tempfile.mkstemp(dir=d)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(live, f, indent=2)
+    os.replace(tmp, slot_path)
+    os.chmod(slot_path, 0o600)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    sys.exit(0)
+PY
+}
+
 cmd_add() {
     echo -e "${CYAN}Logging out current Codex session...${NC}"
     if [[ -f "$CODEX_AUTH" ]]; then
@@ -192,6 +251,7 @@ cmd_use() {
     fi
 
     # Copy auth.json to ~/.codex/
+    writeback_current_account   # save live rotated token into the outgoing slot first
     mkdir -p "$(dirname "$CODEX_AUTH")"
     cp "$account_dir/auth.json" "$CODEX_AUTH"
     echo "$email" > "$CDX_ACTIVE"
@@ -588,6 +648,7 @@ activate_account() {
     local email="$1"
     local auth="$CDX_DIR/$email/auth.json"
     [[ -f "$auth" ]] || return 1
+    writeback_current_account   # save live rotated token into the outgoing slot first
     mkdir -p "$(dirname "$CODEX_AUTH")"
     cp "$auth" "$CODEX_AUTH"
     echo "$email" > "$CDX_ACTIVE"
@@ -620,6 +681,9 @@ launch_codex() {
     if [[ -n "$active" ]]; then
         account_dir="$CDX_DIR/$active"
         if [[ -f "$account_dir/auth.json" ]]; then
+            # Save any live rotated token back into the (same) active slot before we
+            # overwrite ~/.codex/auth.json — otherwise a session's rotated token is lost.
+            writeback_current_account
             mkdir -p "$(dirname "$CODEX_AUTH")"
             cp "$account_dir/auth.json" "$CODEX_AUTH"
         fi
