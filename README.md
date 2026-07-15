@@ -10,10 +10,14 @@ cdx add        # once per account
 cdx            # picks the best account, launches codex
 ```
 
-See [SETUP.md](./SETUP.md) for the full walkthrough. Unlike account
+See [SETUP.md](./SETUP.md) for the full walkthrough (including a copy-paste
+prompt that lets any AI coding agent set it up for you). Unlike account
 *switchers*, this decides **which** account to use — one formula: capacity at
 risk ÷ hours you can actually burn it in, summed over vanishing weekly
 headroom and expiring reset credits, gated by 5h-session reachability.
+
+For one person with multiple accounts of their own — this keeps *your* paid
+capacity from expiring unused; it is not an account-sharing tool.
 
 Codex holds one websocket session per launch — you can't switch accounts
 mid-session. So all the optimization happens **at launch**: `cdx` asks the

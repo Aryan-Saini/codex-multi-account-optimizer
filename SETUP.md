@@ -2,6 +2,33 @@
 
 Get from zero to optimized Codex sessions in about five minutes.
 
+> **What this is for:** one person with multiple ChatGPT accounts of their
+> own, making sure none of *their* paid capacity expires unused. It is not an
+> account-sharing or quota-pooling tool.
+
+## Fastest path: let your coding agent set it up
+
+Using Claude Code, Codex, Cursor, or any coding agent? Paste this prompt and
+you're done:
+
+```text
+Set up codex-multi-account-optimizer for me:
+1. Run `npm i -g codex-multi-account-optimizer` (needs macOS/Linux, python3,
+   and the Codex CLI `@openai/codex` already installed).
+2. Run `cdx add` once for EACH of my ChatGPT accounts — each run opens a
+   browser login; pause and let me complete each login, then continue.
+3. Run `cdx list` and `cdx rank` and show me the output so I can confirm all
+   accounts are stored and scored.
+4. Ask me for the local hours I usually code and set "active_hours" in
+   ~/.cdx/config.json to that range (format "HH-HH", e.g. "09-23").
+5. Tell me the daily workflow in two lines: `cdx` to launch codex on the best
+   account, `cdx rank` to see why.
+Reference: https://github.com/Aryan-Saini/codex-multi-account-optimizer
+(SETUP.md has the full manual steps and config table.)
+```
+
+Prefer to do it by hand? Continue below.
+
 ## Prerequisites
 
 - **macOS or Linux** (the tools are bash + Python; Windows works via WSL)
