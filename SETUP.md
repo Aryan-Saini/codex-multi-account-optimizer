@@ -21,8 +21,8 @@ Set up codex-multi-account-optimizer for me:
    accounts are stored and scored.
 4. Ask me for the local hours I usually code and set "active_hours" in
    ~/.cdx/config.json to that range (format "HH-HH", e.g. "09-23").
-5. Tell me the daily workflow in two lines: `cdx` to launch codex on the best
-   account, `cdx rank` to see why.
+5. Tell me the daily workflow in two lines: `cdx optimize` to launch codex on
+   the best account, `cdx rank` to see the ranking and decide myself.
 Reference: https://github.com/Aryan-Saini/codex-multi-account-optimizer
 (SETUP.md has the full manual steps and config table.)
 ```
@@ -68,28 +68,28 @@ cdx list
 
 ## 3. Use it
 
+Two commands:
+
 ```sh
-cdx                 # picks the best account, launches codex
-cdx "fix the bug"   # same, with a prompt
+cdx rank                     # scored ranking of all accounts — see who to burn and why
+cdx optimize                 # switch to the top-ranked account and launch codex
+cdx optimize "fix the bug"   # same, with a prompt
 ```
 
-That's the whole workflow. Before every launch the optimizer refreshes tokens,
-pulls live usage for all accounts in parallel (~2s, cached 45s), scores them,
-and starts codex on the winner. You'll see one line telling you which account
-it chose and why, e.g.:
+`cdx optimize` refreshes tokens, pulls live usage for all accounts (~2s,
+cached 45s), scores them, switches to the winner, and starts codex. `cdx rank`
+shows the same scoring as a table so you can decide yourself, e.g. which
+account has a reset credit about to expire or weekly headroom about to vanish.
 
-```
-cdx: using work@example.com (credit expires in 2d → burn soon; weekly 84% left, resets 3d (2d burnable))
-```
+Plain `cdx` (or `cdx "prompt"`) just launches codex with whatever account is
+active — it never switches on its own.
 
 Useful extras:
 
 ```sh
-cdx rank            # ranked table: every window, every credit + expiry, per account
-cdx best            # switch to the best account without launching codex
 cdx redeem          # redeem the earliest-expiring rate-limit reset credit
-cdx use <email>     # manual override, sticky until the next optimized launch
-cdx --no-opt        # skip optimization for one launch (or CDX_NO_OPT=1)
+cdx use <email>     # switch accounts manually
+cdx list            # list stored accounts
 ```
 
 ## 4. Tune it (optional)
@@ -114,7 +114,7 @@ README before touching them.
 ```zsh
 _cdx() {
   if (( CURRENT == 2 )); then
-    local -a subcmds=(add list ls use remove rm relogin usage best rank redeem help)
+    local -a subcmds=(add list ls use remove rm relogin usage optimize rank redeem help)
     _describe 'cdx command' subcmds
   elif [[ ${words[2]} == (use|remove|rm|relogin|redeem) ]]; then
     local -a accounts=("${(@f)$(ls "$HOME/.cdx/accounts/" 2>/dev/null)}")
@@ -129,9 +129,9 @@ compdef _cdx cdx
 - **`✗ account — needs cdx relogin`** — the refresh token was invalidated
   server-side (commonly caused by using the same account from two machines).
   Run `cdx relogin <email>`.
-- **Launch shows no "cdx: using …" line** — the optimizer timed out or you're
-  offline; cdx silently fell back to the current active account. Run
-  `cdx rank` to see errors per account.
+- **`cdx optimize` fails or hangs** — you're likely offline or the API is
+  down; run plain `cdx` to launch with the current account (no network
+  needed), and `cdx rank` to see per-account errors.
 - **Windows** — use WSL; native Windows isn't supported.
 
 ## Uninstall

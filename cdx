@@ -654,28 +654,9 @@ activate_account() {
     echo "$email" > "$CDX_ACTIVE"
 }
 
-# Before launching codex: ask the optimizer for the best account. On any
-# failure/timeout, fall back silently to the current active account.
-optimize_before_launch() {
-    [[ "${CDX_NO_OPT:-}" == "1" ]] && return 0
-    [[ -x "$CDX_OPTIMIZER" ]] || return 0
-    local picked winner reason
-    picked=$("$CDX_OPTIMIZER" pick --tsv 2>/dev/null) || return 0
-    winner="${picked%%$'\t'*}"
-    reason="${picked#*$'\t'}"
-    [[ -n "$winner" ]] || return 0
-    local active
-    active=$(get_active)
-    if [[ "$winner" != "$active" ]]; then
-        activate_account "$winner" || return 0
-        echo -e "${CYAN}cdx: using ${BOLD}${winner}${NC}${CYAN} (${reason})${NC}" >&2
-    fi
-    return 0
-}
-
-# Copy active account auth into place, run optimizer, exec codex.
+# Copy active account auth into place and exec codex (no optimization —
+# plain `cdx` is fully predictable; use `cdx optimize` for the auto-pick).
 launch_codex() {
-    optimize_before_launch
     local active account_dir
     active=$(get_active)
     if [[ -n "$active" ]]; then
@@ -691,7 +672,9 @@ launch_codex() {
     exec codex $CODEX_FLAGS "$@"
 }
 
-cmd_best() {
+# `cdx optimize [codex args...]`: switch to the optimizer's best account,
+# show the reasoning, then launch codex on it.
+cmd_optimize() {
     if [[ ! -x "$CDX_OPTIMIZER" ]]; then
         echo -e "${RED}cdx-optimizer not found (looked at: $CDX_OPTIMIZER)${NC}"
         exit 1
@@ -702,6 +685,7 @@ cmd_best() {
         exit 1
     }
     cmd_use "$winner"
+    launch_codex "$@"
 }
 
 # --------------------------------------------------------------------------
@@ -709,26 +693,20 @@ cmd_best() {
 cmd_help() {
     echo -e "${BOLD}cdx${NC} — Codex multi-account manager"
     echo ""
-    echo -e "  ${BOLD}cdx${NC}              Launch codex with best account (auto-optimized)"
+    echo -e "  ${BOLD}cdx${NC}              Launch codex with the active account"
+    echo -e "  ${BOLD}cdx optimize${NC}     Switch to the optimizer's best account and launch codex"
     echo -e "  ${BOLD}cdx add${NC}          Log in and store a new account"
     echo -e "  ${BOLD}cdx relogin [email]${NC} Refresh token for existing account"
     echo -e "  ${BOLD}cdx list${NC}         List all stored accounts"
     echo -e "  ${BOLD}cdx use <email>${NC}  Switch active account"
     echo -e "  ${BOLD}cdx remove <email>${NC} Remove a stored account"
     echo -e "  ${BOLD}cdx usage${NC}        Show rate limit usage for all accounts"
-    echo -e "  ${BOLD}cdx best${NC}         Switch to the optimizer's best account"
     echo -e "  ${BOLD}cdx rank${NC}         Ranked usage/credit status for all accounts"
     echo -e "  ${BOLD}cdx redeem [email]${NC} Redeem a rate-limit reset credit"
-    echo -e "  ${BOLD}cdx --no-opt ...${NC} Skip optimization (also: CDX_NO_OPT=1)"
     echo -e "  ${BOLD}cdx help${NC}         Show this help"
 }
 
 # Main
-if [[ "${1:-}" == "--no-opt" ]]; then
-    export CDX_NO_OPT=1
-    shift
-fi
-
 case "${1:-}" in
     add)
         cmd_add
@@ -756,8 +734,8 @@ case "${1:-}" in
     usage)
         cmd_usage
         ;;
-    best)
-        cmd_best
+    optimize|best)
+        cmd_optimize "${@:2}"
         ;;
     rank|status-all)
         exec "$CDX_OPTIMIZER" status
@@ -769,7 +747,7 @@ case "${1:-}" in
         cmd_help
         ;;
     "")
-        # No args — pick best account, then launch codex with bypass flags
+        # No args — launch codex with the active account + bypass flags
         launch_codex
         ;;
     *)

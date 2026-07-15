@@ -7,7 +7,8 @@ reset credit ever goes to waste.
 ```sh
 npm i -g codex-multi-account-optimizer
 cdx add        # once per account
-cdx            # picks the best account, launches codex
+cdx optimize   # picks the best account, launches codex
+cdx rank       # or: see the ranking and decide yourself
 ```
 
 See [SETUP.md](./SETUP.md) for the full walkthrough (including a copy-paste
@@ -20,9 +21,11 @@ For one person with multiple accounts of their own — this keeps *your* paid
 capacity from expiring unused; it is not an account-sharing tool.
 
 Codex holds one websocket session per launch — you can't switch accounts
-mid-session. So all the optimization happens **at launch**: `cdx` asks the
-optimizer which account to use for the whole upcoming session, switches to it,
-then execs `codex`.
+mid-session. So all the optimization happens **at launch**: `cdx optimize`
+asks the optimizer which account to use for the whole upcoming session,
+switches to it, then execs `codex`. Plain `cdx` never switches on its own —
+it launches whatever account is active, and `cdx rank` shows you the scored
+ranking so you can decide manually.
 
 ## What's in here
 
@@ -49,11 +52,10 @@ Requires: `codex` CLI on PATH, python3, bash. No pip installs.
 
 | command | what it does |
 |---|---|
-| `cdx` / `cdx "prompt"` | pick best account, switch if needed, launch codex |
-| `cdx best` | switch to the optimizer's best account (no launch) |
+| `cdx optimize` / `cdx optimize "prompt"` | pick best account, switch, launch codex |
 | `cdx rank` (alias `cdx status-all`) | ranked table: windows, % left, reset times, credits |
+| `cdx` / `cdx "prompt"` | launch codex with the active account (no switching) |
 | `cdx redeem [email]` | list reset credits, confirm, consume the earliest-expiring |
-| `cdx --no-opt ...` or `CDX_NO_OPT=1 cdx ...` | skip optimization for this launch |
 | `cdx add / list / use / remove / relogin / usage` | unchanged account management |
 
 You can also run `cdx-optimizer pick|status|redeem` directly. `pick` prints the
@@ -130,13 +132,15 @@ Created with defaults on first run:
 - **"needs `cdx relogin <email>`"** — that account's refresh token is expired,
   reused, or invalidated. Run `cdx relogin <email>` and sign in again. The
   optimizer will never retry a terminally-dead token on its own.
-- **Offline / API down** — `pick` exits nonzero and `cdx` silently falls back
-  to whatever account is currently active. Launching always works.
+- **Offline / API down** — `cdx optimize` fails loudly and keeps the current
+  account; plain `cdx` never needs the network. Launching always works.
 - **Optimization feels slow** — it's bounded (~9s worst case, usually <2s, and
-  cached for `cache_seconds`). Use `cdx --no-opt` to skip entirely.
+  cached for `cache_seconds`). Plain `cdx` skips it entirely.
 - **Refresh token safety** — OpenAI rotates the refresh token on every refresh;
-  the optimizer always writes the new one back atomically, so don't run two
-  refreshes for the same account at the same instant from different tools.
+  the optimizer writes the new one back atomically, takes a per-account lock,
+  reconciles with the live `~/.codex/auth.json`, and staggers API calls so
+  multi-account polling doesn't look like automation. Still: avoid running
+  other token-refreshing tools against the same accounts at the same instant.
 
 ## Shell completion
 
