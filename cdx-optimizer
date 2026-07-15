@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""cdx-optimizer — pick the best Codex account for your next session.
+
+Works with the `cdx` multi-account manager (accounts in ~/.cdx/accounts/<email>/auth.json).
+Stdlib only. Subcommands:
+
+  pick            refresh tokens, fetch usage for all accounts, print winner email to stdout
+                  (ranked reasoning goes to stderr). `--tsv` prints "email<TAB>reason".
+  status          human-readable ranked table for all accounts
+  redeem [email]  list rate-limit reset credits and consume the earliest-expiring one
+                  (interactive confirm; `--auto` skips the confirm)
+
+Scoring goal: maximize total capacity consumed before it evaporates.
+Weights below are deliberately simple named constants — tweak away.
+"""
+
+import json
+import os
+import sys
+import threading
+import time
+import uuid
+import base64
+import urllib.request
+import urllib.error
+from datetime import datetime, timezone
+
+# ---------------------------------------------------------------------------
+# Scoring weights (higher score = use this account first)
+#
+# Everything perishable competes on ONE axis: percent of window capacity at
+# risk / hours left to use it, times VANISH_WEIGHT.
+#
+# VANISH_WEIGHT           Urgency per (percent-at-risk / hour-until-deadline).
+#                         Weekly headroom: 90% left resetting in 10h (9.0) must
+#                         beat 90% left resetting in 6d (0.6).
+# CREDIT_WINDOW_VALUE     A reset credit refills one full window, so it is 100
+#                         percentage points at risk at its expires_at deadline.
+# CREDIT_FILL_BUFFER_H    To redeem a credit usefully the window must be full
+#                         first, so a credit's effective deadline is expires_at
+#                         minus this many hours of burn time. Net effect: 30%
+#                         vanishing from a weekly window TODAY outranks a credit
+#                         expiring in 3 days (you can fill+redeem tomorrow), but
+#                         a credit inside its final day dominates.
+# WEEKLY_PCT_PER_5H       How many weekly percentage points one FULL 5h window
+#                         can deliver (plan-dependent; ~5 full 5h windows per
+#                         weekly budget → 20). Near the weekly reset, headroom
+#                         beyond what the remaining 5h windows can deliver is
+#                         unreachable — already lost, so not scored as at-risk.
+# BURST_HARD_PENALTY      5h window nearly empty (< BURST_LOW_PCT left) and not
+#                         resetting soon: the account can't absorb a session now.
+# BURST_SOFT_PENALTY      Same, but the 5h window resets within BURST_RESET_SOON_S.
+# CAPACITY_TIEBREAK       Small nudge: more total remaining % across windows wins.
+# CREDIT_BANK_TIEBREAK    Smaller nudge: more banked (non-urgent) credits wins.
+# ---------------------------------------------------------------------------
+VANISH_WEIGHT = 60.0
+CREDIT_WINDOW_VALUE = 100.0
+CREDIT_FILL_BUFFER_H = 12.0
+WEEKLY_PCT_PER_5H = 20.0
+BURST_HARD_PENALTY = 400.0
+BURST_SOFT_PENALTY = 50.0
+BURST_LOW_PCT = 15.0
+BURST_RESET_SOON_S = 1800
+CAPACITY_TIEBREAK = 0.5
+CREDIT_BANK_TIEBREAK = 0.1
+
+CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+TOKEN_URL = "https://auth.openai.com/oauth/token"
+API_BASE = "https://chatgpt.com/backend-api"
+TERMINAL_REFRESH_ERRORS = {
+    "refresh_token_expired",
+    "refresh_token_reused",
+    "refresh_token_invalidated",
+}
+
+CDX_HOME = os.path.expanduser("~/.cdx")
+ACCOUNTS_DIR = os.path.join(CDX_HOME, "accounts")
+ACTIVE_FILE = os.path.join(CDX_HOME, "active")
+CONFIG_FILE = os.path.join(CDX_HOME, "config.json")
+CACHE_FILE = os.path.join(CDX_HOME, "cache.json")
+
+DEFAULT_CONFIG = {
+    "expiring_credit_days": 7,   # credits expiring within this many days = urgent
+    "auto_redeem": "prompt",     # prompt | always | never (at launch, limit_reached + expiring credit)
+    "min_headroom_percent": 2,   # below this % left on gating window = exhausted
+    "cache_seconds": 45,         # usage response cache TTL
+    "active_hours": "09-24",     # local hours you actually run codex; capacity
+                                 # is only burnable inside these, so urgency is
+                                 # scored against usable burn hours, not wall clock
+}
+
+REQUEST_TIMEOUT = 5   # seconds, per HTTP request
+OVERALL_DEADLINE = 9  # seconds, pick/status must finish fetching by then
+
+DIM, BOLD, RED, GREEN, YELLOW, CYAN, NC = (
+    "\033[2m", "\033[1m", "\033[0;31m", "\033[0;32m", "\033[1;33m", "\033[0;36m", "\033[0m")
+
+
+def err(msg=""):
+    print(msg, file=sys.stderr)
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def atomic_write_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    existing = load_json(CONFIG_FILE, None)
+    if isinstance(existing, dict):
+        cfg.update({k: existing[k] for k in DEFAULT_CONFIG if k in existing})
+    else:
+        os.makedirs(CDX_HOME, exist_ok=True)
+        atomic_write_json(CONFIG_FILE, cfg)
+    return cfg
+
+
+def get_active():
+    try:
+        with open(ACTIVE_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def list_accounts():
+    if not os.path.isdir(ACCOUNTS_DIR):
+        return []
+    out = []
+    for name in sorted(os.listdir(ACCOUNTS_DIR)):
+        p = os.path.join(ACCOUNTS_DIR, name, "auth.json")
+        if os.path.isfile(p):
+            out.append((name, p))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# HTTP helpers
+# ---------------------------------------------------------------------------
+
+def http_json(url, method="GET", token=None, payload=None):
+    """Returns (status, parsed_json_or_None). Raises OSError on network failure."""
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as r:
+            body = r.read().decode()
+            status = r.status
+    except urllib.error.HTTPError as e:
+        body = e.read().decode()
+        status = e.code
+    try:
+        return status, json.loads(body)
+    except ValueError:
+        return status, None
+
+
+def jwt_payload(token):
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        return json.loads(base64.urlsafe_b64decode(part))
+    except Exception:
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# Per-account fetch: refresh token if needed, then usage + credits
+# ---------------------------------------------------------------------------
+
+class Account:
+    def __init__(self, email, auth_path):
+        self.email = email
+        self.auth_path = auth_path
+        self.plan = "?"
+        self.usage = None          # /wham/usage response
+        self.credits = []          # available credits, sorted by expires_at
+        self.needs_relogin = False
+        self.error = None          # human string when unusable
+        self.score = None
+        self.reason = ""
+        self.usable = False
+        self.limit_reached = False
+        self.windows = {}          # {"5h": {...}, "weekly": {...}, "daily": {...}}
+        self.gating_left = None    # % left on the most-constrained window
+
+    def access_token(self):
+        d = load_json(self.auth_path, {})
+        return d.get("tokens", {}).get("access_token", "")
+
+
+def refresh_token(acct, cache_entry):
+    """Refresh and atomically write back rotated tokens. Returns new access token or None."""
+    earliest = cache_entry.get("earliest_refresh_at")
+    if earliest:
+        try:
+            t = datetime.fromisoformat(earliest.replace("Z", "+00:00"))
+            if now_utc() < t:
+                return acct.access_token() or None  # not allowed to refresh yet
+        except ValueError:
+            pass
+    auth = load_json(acct.auth_path, None)
+    rt = (auth or {}).get("tokens", {}).get("refresh_token")
+    if not rt:
+        acct.needs_relogin = True
+        acct.error = "no refresh token — needs `cdx relogin`"
+        return None
+    status, resp = http_json(TOKEN_URL, method="POST", payload={
+        "client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": rt})
+    if status == 200 and resp and resp.get("access_token"):
+        auth["tokens"]["access_token"] = resp["access_token"]
+        if resp.get("refresh_token"):   # ROTATES every refresh — must write back
+            auth["tokens"]["refresh_token"] = resp["refresh_token"]
+        if resp.get("id_token"):
+            auth["tokens"]["id_token"] = resp["id_token"]
+        auth["last_refresh"] = now_utc().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        atomic_write_json(acct.auth_path, auth)
+        os.chmod(acct.auth_path, 0o600)
+        if resp.get("earliest_refresh_at"):
+            cache_entry["earliest_refresh_at"] = resp["earliest_refresh_at"]
+        return resp["access_token"]
+    code = ""
+    if isinstance(resp, dict):
+        e = resp.get("error")
+        code = e.get("code", "") if isinstance(e, dict) else (e or resp.get("code") or "")
+    if code in TERMINAL_REFRESH_ERRORS:
+        acct.needs_relogin = True
+        acct.error = "%s — needs `cdx relogin %s`" % (code, acct.email)
+    else:
+        acct.error = "token refresh failed (%s %s)" % (status, code or "transient")
+    return None
+
+
+def fetch_account(acct, cache, cfg):
+    """Fills acct.usage / acct.credits / errors. Uses + updates cache[email]."""
+    entry = cache.setdefault(acct.email, {})
+    fresh = time.time() - entry.get("fetched_at", 0) < cfg["cache_seconds"]
+    if fresh and entry.get("usage"):
+        acct.usage = entry["usage"]
+        acct.credits = entry.get("credits", [])
+        return
+
+    token = acct.access_token()
+    exp = jwt_payload(token).get("exp", 0) if token else 0
+    if not token or exp - time.time() < 300:
+        token = refresh_token(acct, entry)
+    if not token:
+        acct.error = acct.error or "no usable access token"
+        return
+
+    try:
+        status, usage = http_json(API_BASE + "/wham/usage", token=token)
+        if status == 401:  # stale token mid-flow: force refresh, retry once
+            token = refresh_token(acct, entry)
+            if not token:
+                return
+            status, usage = http_json(API_BASE + "/wham/usage", token=token)
+        if status != 200 or not isinstance(usage, dict) or "rate_limit" not in usage:
+            acct.error = "usage fetch failed (HTTP %s)" % status
+            return
+        acct.usage = usage
+        cstatus, cresp = http_json(API_BASE + "/wham/rate-limit-reset-credits", token=token)
+        if cstatus == 200 and isinstance(cresp, dict):
+            avail = [c for c in cresp.get("credits", []) if c.get("status") == "available"]
+            acct.credits = sorted(avail, key=lambda c: c.get("expires_at") or "9999")
+    except OSError as e:
+        acct.error = "network error (%s)" % getattr(e, "reason", e)
+        return
+
+    entry.update({"fetched_at": time.time(), "usage": acct.usage, "credits": acct.credits})
+
+
+# ---------------------------------------------------------------------------
+# Scoring
+# ---------------------------------------------------------------------------
+
+def window_name(w):
+    secs = w.get("limit_window_seconds", 0)
+    if secs >= 604800:
+        return "weekly"
+    if secs >= 86400:
+        return "daily"
+    return "5h"
+
+
+def parse_iso_days(iso):
+    """Days from now until an ISO timestamp (float), or None."""
+    if not iso:
+        return None
+    try:
+        t = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        return (t - now_utc()).total_seconds() / 86400.0
+    except ValueError:
+        return None
+
+
+def fmt_dur(secs):
+    secs = max(0, int(secs))
+    if secs >= 172800:
+        return "%dd" % (secs // 86400)
+    if secs >= 3600:
+        return "%dh" % (secs // 3600)
+    if secs >= 60:
+        return "%dm" % (secs // 60)
+    return "%ds" % secs
+
+
+def usable_hours_until(hours_ahead, active_hours):
+    """Hours inside the user's active window between now and now+hours_ahead.
+
+    active_hours is "HH-HH" local time (end 24 = midnight). Capacity can only
+    be burned while the user is actually at the keyboard, so urgency denominators
+    use this instead of wall-clock time.
+    """
+    try:
+        start_h, end_h = (int(x) for x in str(active_hours).split("-"))
+    except ValueError:
+        return max(hours_ahead, 0.0)
+    if not 0 <= start_h < end_h <= 24:
+        return max(hours_ahead, 0.0)
+    t = datetime.now()
+    now_h = t.hour + t.minute / 60.0
+    total, remaining = 0.0, max(hours_ahead, 0.0)
+    while remaining > 0:
+        day_left = 24.0 - now_h
+        chunk = min(remaining, day_left)
+        lo, hi = max(now_h, float(start_h)), min(now_h + chunk, float(end_h))
+        if hi > lo:
+            total += hi - lo
+        remaining -= chunk
+        now_h = 0.0
+    return total
+
+
+def score_account(acct, cfg):
+    """Sets acct.score / acct.reason / acct.usable / acct.limit_reached."""
+    if acct.needs_relogin or acct.error or not acct.usage:
+        acct.reason = acct.error or "no data"
+        return
+
+    rl = acct.usage.get("rate_limit", {})
+    acct.plan = acct.usage.get("plan_type", "?")
+    acct.limit_reached = bool(rl.get("limit_reached"))
+    # Identify windows by limit_window_seconds, never by primary/secondary position.
+    for w in (rl.get("primary_window"), rl.get("secondary_window")):
+        if isinstance(w, dict) and w.get("limit_window_seconds"):
+            acct.windows[window_name(w)] = w
+    if not acct.windows:
+        acct.reason = "no rate-limit windows in response"
+        return
+
+    left = {n: max(0.0, 100.0 - float(w.get("used_percent", 0))) for n, w in acct.windows.items()}
+    gate_name = min(left, key=left.get)
+    acct.gating_left = left[gate_name]
+
+    # Urgent credits (expiring within expiring_credit_days) — count them all;
+    # two credits expiring soon are twice the capacity at risk.
+    urgent = [d for d in (parse_iso_days(c.get("expires_at")) for c in acct.credits)
+              if d is not None and d <= cfg["expiring_credit_days"]]
+
+    # HARD FILTER: gating window exhausted and no redeemable credit -> unusable
+    exhausted = acct.gating_left < cfg["min_headroom_percent"]
+    if exhausted and not acct.credits:
+        acct.reason = "%s window %d%% left, no reset credits — exhausted" % (
+            gate_name, acct.gating_left)
+        return
+
+    score = 0.0
+    bits = []
+
+    active = cfg.get("active_hours", "09-24")
+
+    # One axis for everything perishable: percent at risk / USABLE burn hours
+    # until deadline (wall-clock time you're asleep/away can't burn anything).
+    if urgent:
+        # Each credit is a full window (100%) at risk; its effective deadline
+        # is expires_at minus the burn time needed to fill the window first.
+        for d in urgent:
+            hrs = max(usable_hours_until(d * 24.0, active) - CREDIT_FILL_BUFFER_H, 0.5)
+            score += VANISH_WEIGHT * (CREDIT_WINDOW_VALUE / hrs)
+        soonest = min(urgent)
+        bits.append("%s expires in %.0fd → burn soon" % (
+            "credit" if len(urgent) == 1 else "%d credits, first" % len(urgent),
+            max(soonest, 0)))
+        # Salvage: a credit inside its final day should be redeemed at whatever
+        # the window's used% is — recovering part of a window beats losing 100%.
+        if soonest <= 1.0 and any(v < 100.0 for v in left.values()):
+            bits.append("REDEEM TODAY (`cdx redeem`) — expires in %s, salvages %.0f%%"
+                        % (fmt_dur(soonest * 86400), 100.0 - min(left.values())))
+    elif acct.credits:
+        bits.append("%d banked credit%s" % (len(acct.credits), "s" if len(acct.credits) > 1 else ""))
+
+    # Budget window = the longest window (weekly, or daily on plans without
+    # one). The 5h window is a rate gate, not a budget — handled below.
+    budget_name = max(acct.windows, key=lambda n: acct.windows[n].get("limit_window_seconds", 0))
+    bw = acct.windows[budget_name]
+    wall_hrs = float(bw.get("reset_after_seconds", 0)) / 3600.0
+    burn_hrs = max(usable_hours_until(wall_hrs, active), 0.5)
+
+    # Reachable headroom: budget headroom beyond what the remaining 5h windows
+    # can deliver before the budget reset is already lost — don't score it.
+    # Sessions are further limited to the ones inside active hours (~5h each).
+    reachable = left[budget_name]
+    gate = acct.windows.get("5h") if budget_name != "5h" else None
+    if gate:
+        gate_reset_h = float(gate.get("reset_after_seconds", 0)) / 3600.0
+        fresh_windows = int((wall_hrs - gate_reset_h) // 5) + 1 if wall_hrs > gate_reset_h else 0
+        windows = min(left["5h"] / 100.0 + fresh_windows, burn_hrs / 5.0)
+        reachable = min(reachable, WEEKLY_PCT_PER_5H * windows)
+
+    score += VANISH_WEIGHT * (reachable / burn_hrs)
+    if reachable < left[budget_name] - 0.5:
+        bits.append("%s %.0f%% left but only ~%.0f%% reachable in your remaining sessions before reset (%s)" % (
+            budget_name, left[budget_name], reachable, fmt_dur(bw.get("reset_after_seconds", 0))))
+    else:
+        bits.append("%s %.0f%% left, resets %s (%s burnable)" % (
+            budget_name, left[budget_name], fmt_dur(bw.get("reset_after_seconds", 0)),
+            fmt_dur(burn_hrs * 3600)))
+
+    fh = acct.windows.get("5h") if budget_name != "5h" else None
+    if fh:
+        if left["5h"] < BURST_LOW_PCT:
+            soon = float(fh.get("reset_after_seconds", 0)) <= BURST_RESET_SOON_S
+            score -= BURST_SOFT_PENALTY if soon else BURST_HARD_PENALTY
+            bits.append("5h %.0f%% left%s" % (
+                left["5h"], " (resets %s)" % fmt_dur(fh["reset_after_seconds"]) if soon else " — burst-gated"))
+        else:
+            bits.append("5h %.0f%% left" % left["5h"])
+
+    score += CAPACITY_TIEBREAK * sum(left.values())
+    score += CREDIT_BANK_TIEBREAK * len(acct.credits)
+
+    if exhausted:
+        bits.append("LIMIT REACHED — usable only after redeeming a credit")
+
+    acct.score = score
+    acct.usable = True
+    acct.reason = "; ".join(bits)
+
+
+def gather(cfg):
+    accounts = [Account(e, p) for e, p in list_accounts()]
+    if not accounts:
+        err("cdx-optimizer: no accounts in %s (run `cdx add`)" % ACCOUNTS_DIR)
+        sys.exit(1)
+    cache = load_json(CACHE_FILE, {})
+    if not isinstance(cache, dict):
+        cache = {}
+    # Daemon threads so a hung request can never hold the process past the deadline.
+    deadline = time.time() + OVERALL_DEADLINE
+    threads = [(threading.Thread(target=fetch_account, args=(a, cache, cfg), daemon=True), a)
+               for a in accounts]
+    for t, _ in threads:
+        t.start()
+    for t, a in threads:
+        t.join(max(0.0, deadline - time.time()))
+        if t.is_alive():
+            a.error = a.error or "timed out"
+    try:
+        os.makedirs(CDX_HOME, exist_ok=True)
+        atomic_write_json(CACHE_FILE, cache)
+    except OSError:
+        pass
+    for a in accounts:
+        score_account(a, cfg)
+    accounts.sort(key=lambda a: (a.usable, a.score if a.score is not None else float("-inf")),
+                  reverse=True)
+    return accounts
+
+
+def choose_winner(accounts, cfg, allow_redeem):
+    """First ranked account that can take a session now (redeeming if allowed)."""
+    for a in accounts:
+        if not a.usable:
+            continue
+        blocked = a.gating_left is not None and a.gating_left < cfg["min_headroom_percent"]
+        if not blocked:
+            return a, False
+        if a.credits and allow_redeem and maybe_redeem(a, cfg):
+            return a, True
+    return None, False
+
+
+def maybe_redeem(acct, cfg):
+    """Apply auto_redeem policy for a limit_reached account holding a credit."""
+    policy = cfg["auto_redeem"]
+    if policy == "never":
+        return False
+    if policy == "prompt":
+        try:
+            with open("/dev/tty", "r+") as tty:
+                tty.write("cdx: %s is rate-limited but holds a reset credit "
+                          "(expires %s). Redeem it? [y/N] " %
+                          (acct.email, (acct.credits[0].get("expires_at") or "?")[:10]))
+                tty.flush()
+                if tty.readline().strip().lower() not in ("y", "yes"):
+                    return False
+        except OSError:
+            return False  # no TTY → treat as never
+    return consume_credit(acct) is True
+
+
+def consume_credit(acct):
+    """Consume the earliest-expiring available credit. True on reset."""
+    token = acct.access_token()
+    if not token or not acct.credits:
+        return False
+    credit = acct.credits[0]
+    try:
+        status, resp = http_json(API_BASE + "/wham/rate-limit-reset-credits/consume",
+                                 method="POST", token=token,
+                                 payload={"redeem_request_id": str(uuid.uuid4()),
+                                          "credit_id": credit.get("id")})
+    except OSError as e:
+        err("cdx-optimizer: redeem failed: %s" % e)
+        return False
+    code = (resp or {}).get("code")
+    err("cdx-optimizer: redeem %s → %s (windows_reset=%s)" % (
+        acct.email, code, (resp or {}).get("windows_reset")))
+    # Invalidate cache so next pick refetches real state
+    cache = load_json(CACHE_FILE, {})
+    if isinstance(cache, dict) and acct.email in cache:
+        cache[acct.email].pop("fetched_at", None)
+        atomic_write_json(CACHE_FILE, cache)
+    return status == 200 and code == "reset"
+
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+def rank_lines(accounts, active):
+    lines = []
+    for i, a in enumerate(accounts):
+        mark = "*" if a.email == active else " "
+        if a.usable:
+            lines.append(" %d.%s %-30s score %6.0f  %s" % (i + 1, mark, a.email, a.score, a.reason))
+        else:
+            lines.append(" -.%s %-30s UNUSABLE: %s" % (mark, a.email, a.reason))
+    return lines
+
+
+def cmd_pick(args):
+    cfg = load_config()
+    accounts = gather(cfg)
+    active = get_active()
+    for line in rank_lines(accounts, active):
+        err(line)
+    winner, redeemed = choose_winner(accounts, cfg, allow_redeem=True)
+    if winner is None:
+        err("cdx-optimizer: no usable account")
+        sys.exit(1)
+    err("cdx-optimizer: pick → %s (%s)%s" % (
+        winner.email, winner.reason, " [credit redeemed]" if redeemed else ""))
+    if "--tsv" in args:
+        print("%s\t%s" % (winner.email, winner.reason))
+    else:
+        print(winner.email)
+
+
+def cmd_status(_args):
+    cfg = load_config()
+    accounts = gather(cfg)
+    active = get_active()
+    print("%sCodex accounts (ranked)%s" % (BOLD, NC))
+    for a in accounts:
+        tag = " %s(active)%s" % (GREEN, NC) if a.email == active else ""
+        if a.needs_relogin:
+            print("\n%s✗ %s%s  %sneeds `cdx relogin %s`%s" % (RED, a.email, NC + tag, RED, a.email, NC))
+            continue
+        if not a.usage:
+            print("\n%s✗ %s%s  %s%s%s" % (RED, a.email, NC + tag, DIM, a.reason, NC))
+            continue
+        flag = " %sLIMIT REACHED%s" % (RED, NC) if a.limit_reached else ""
+        print("\n%s%s%s%s  %s(%s)%s%s  score=%s" % (
+            BOLD, a.email, NC, tag, DIM, a.plan, NC, flag,
+            "%.0f" % a.score if a.score is not None else "unusable"))
+        for name in ("5h", "daily", "weekly"):
+            w = a.windows.get(name)
+            if not w:
+                continue
+            left = max(0.0, 100.0 - float(w.get("used_percent", 0)))
+            color = RED if left <= 10 else YELLOW if left <= 40 else GREEN
+            print("    %-7s %s%3.0f%% left%s  %sresets in %s%s" % (
+                name, color, left, NC, DIM, fmt_dur(w.get("reset_after_seconds", 0)), NC))
+        for c in a.credits:
+            days = parse_iso_days(c.get("expires_at"))
+            urgent = days is not None and days <= cfg["expiring_credit_days"]
+            color = YELLOW if urgent else DIM
+            print("    credit  %s%s, expires %s (%s)%s" % (
+                color, c.get("title") or c.get("reset_type") or "reset credit",
+                (c.get("expires_at") or "?")[:10],
+                "in %.0fd — USE SOON" % max(days, 0) if urgent else "in %.0fd" % (days or 0), NC))
+        if not a.usable:
+            print("    %s%s%s" % (RED, a.reason, NC))
+    winner, _ = choose_winner(accounts, cfg, allow_redeem=False)
+    print()
+    if winner:
+        print("%spick would choose:%s %s%s%s — %s" % (BOLD, NC, GREEN, winner.email, NC, winner.reason))
+    else:
+        print("%spick would choose: none usable without redeeming a credit%s" % (RED, NC))
+
+
+def cmd_redeem(args):
+    cfg = load_config()
+    auto = "--auto" in args
+    emails = [a for a in args if not a.startswith("--")]
+    email = emails[0] if emails else get_active()
+    if not email:
+        err("cdx-optimizer: no account given and no active account")
+        sys.exit(1)
+    match = [e for e, _ in list_accounts() if email in e]
+    if len(match) != 1:
+        err("cdx-optimizer: account not found (or ambiguous): %s" % email)
+        sys.exit(1)
+    acct = Account(match[0], os.path.join(ACCOUNTS_DIR, match[0], "auth.json"))
+    cache = load_json(CACHE_FILE, {})
+    if not isinstance(cache, dict):
+        cache = {}
+    cache.setdefault(acct.email, {}).pop("fetched_at", None)  # always fetch fresh
+    fetch_account(acct, cache, cfg)
+    if acct.error:
+        err("cdx-optimizer: %s: %s" % (acct.email, acct.error))
+        sys.exit(1)
+    if not acct.credits:
+        print("No available reset credits for %s." % acct.email)
+        return
+    print("Available reset credits for %s:" % acct.email)
+    for i, c in enumerate(acct.credits):
+        days = parse_iso_days(c.get("expires_at"))
+        print("  %d. %s — expires %s (in %.0fd)" % (
+            i + 1, c.get("title") or c.get("reset_type") or "reset credit",
+            (c.get("expires_at") or "?")[:10], max(days or 0, 0)))
+    if not auto:
+        try:
+            ans = input("Consume the earliest-expiring credit (#1)? [y/N] ")
+        except EOFError:
+            ans = ""
+        if ans.strip().lower() not in ("y", "yes"):
+            print("Aborted.")
+            return
+    ok = consume_credit(acct)
+    print("Redeemed — rate-limit windows reset." if ok else "Redeem did not reset anything.")
+    if not ok:
+        sys.exit(1)
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "status"
+    try:
+        if cmd == "pick":
+            cmd_pick(args[1:])
+        elif cmd == "status":
+            cmd_status(args[1:])
+        elif cmd == "redeem":
+            cmd_redeem(args[1:])
+        else:
+            err(__doc__.strip())
+            sys.exit(2)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

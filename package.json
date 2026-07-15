@@ -1,0 +1,41 @@
+{
+  "name": "codex-multi-account-optimizer",
+  "version": "1.0.0",
+  "description": "Multi-account manager + usage optimizer for the OpenAI Codex CLI. Every launch picks the account with the most capacity at risk — expiring weekly windows, dying reset credits, 5h-session reachability — so no rate limit ever goes to waste.",
+  "bin": {
+    "cdx": "./cdx",
+    "cdx-optimizer": "./cdx-optimizer"
+  },
+  "files": [
+    "cdx",
+    "cdx-optimizer",
+    "README.md",
+    "SETUP.md",
+    "install.sh"
+  ],
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "keywords": [
+    "codex",
+    "openai",
+    "codex-cli",
+    "multi-account",
+    "rate-limit",
+    "account-switcher",
+    "optimizer",
+    "reset-credits",
+    "usage"
+  ],
+  "author": "Aryan Saini",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aryan-Saini/codex-multi-account-optimizer.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Aryan-Saini/codex-multi-account-optimizer/issues"
+  },
+  "homepage": "https://github.com/Aryan-Saini/codex-multi-account-optimizer#readme"
+}

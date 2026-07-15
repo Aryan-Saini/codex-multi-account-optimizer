@@ -1,0 +1,715 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CDX_DIR="$HOME/.cdx/accounts"
+CDX_ACTIVE="$HOME/.cdx/active"
+CODEX_AUTH="$HOME/.codex/auth.json"
+CODEX_FLAGS="--dangerously-bypass-approvals-and-sandbox"
+PI_AUTH="$HOME/.pi/agent/auth.json"
+CDX_OPTIMIZER="${CDX_OPTIMIZER:-$(command -v cdx-optimizer || echo "$HOME/bin/cdx-optimizer")}"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+mkdir -p "$CDX_DIR"
+
+sync_pi() {
+    local auth_file="$1"
+    [[ -f "$auth_file" ]] || return 0
+    [[ -f "$PI_AUTH" ]] || return 0
+    python3 -c "
+import json, sys
+with open('$auth_file') as f:
+    codex = json.load(f)
+tokens = codex.get('tokens', {})
+access = tokens.get('access_token', '')
+refresh = tokens.get('refresh_token', '')
+account_id = tokens.get('account_id', '')
+if not access or not refresh:
+    sys.exit(0)
+try:
+    with open('$PI_AUTH') as f:
+        pi_auth = json.load(f)
+except:
+    pi_auth = {}
+pi_auth['openai-codex'] = {
+    'type': 'oauth',
+    'access': access,
+    'refresh': refresh,
+    'expires': 0,
+    'accountId': account_id
+}
+with open('$PI_AUTH', 'w') as f:
+    json.dump(pi_auth, f, indent=2)
+" 2>/dev/null && echo -e "  ${CYAN}↳ pi synced${NC}"
+}
+
+# Extract email from id_token JWT in an auth.json file
+extract_email() {
+    local auth_file="$1"
+    local id_token
+    id_token=$(python3 -c "
+import json, sys
+with open('$auth_file') as f:
+    d = json.load(f)
+tokens = d.get('tokens', {})
+print(tokens.get('id_token', ''))
+" 2>/dev/null)
+
+    if [[ -z "$id_token" ]]; then
+        echo ""
+        return
+    fi
+
+    # Decode JWT payload (second segment)
+    local payload
+    payload=$(echo "$id_token" | cut -d'.' -f2)
+    # Fix base64url padding
+    local pad=$(( 4 - ${#payload} % 4 ))
+    if [[ $pad -ne 4 ]]; then
+        payload="${payload}$(printf '=%.0s' $(seq 1 $pad))"
+    fi
+    # base64url -> base64
+    payload=$(echo "$payload" | tr '_-' '/+')
+
+    python3 -c "
+import json, base64, sys
+try:
+    data = base64.b64decode('$payload')
+    j = json.loads(data)
+    profile = j.get('https://api.openai.com/profile', {})
+    email = j.get('email') or profile.get('email') or ''
+    print(email.strip())
+except:
+    print('')
+" 2>/dev/null
+}
+
+get_active() {
+    if [[ -f "$CDX_ACTIVE" ]]; then
+        cat "$CDX_ACTIVE"
+    else
+        echo ""
+    fi
+}
+
+cmd_add() {
+    echo -e "${CYAN}Logging out current Codex session...${NC}"
+    if [[ -f "$CODEX_AUTH" ]]; then
+        rm "$CODEX_AUTH"
+    fi
+
+    echo -e "${CYAN}Starting Codex login...${NC}"
+    codex login
+
+    # Wait for auth.json to appear
+    if [[ ! -f "$CODEX_AUTH" ]]; then
+        echo -e "${RED}Login failed — no auth.json found.${NC}"
+        exit 1
+    fi
+
+    local email
+    email=$(extract_email "$CODEX_AUTH")
+
+    if [[ -z "$email" ]]; then
+        echo -e "${YELLOW}Could not extract email from token.${NC}"
+        read -rp "Enter email/label for this account: " email
+        if [[ -z "$email" ]]; then
+            echo -e "${RED}No email provided. Aborting.${NC}"
+            exit 1
+        fi
+    fi
+
+    local account_dir="$CDX_DIR/$email"
+    mkdir -p "$account_dir"
+    cp "$CODEX_AUTH" "$account_dir/auth.json"
+    chmod 600 "$account_dir/auth.json"
+
+    # Set as active
+    echo "$email" > "$CDX_ACTIVE"
+
+    echo -e "${GREEN}Account added: ${BOLD}$email${NC}"
+    echo -e "${GREEN}Set as active account.${NC}"
+}
+
+cmd_list() {
+    local active
+    active=$(get_active)
+
+    if [[ ! -d "$CDX_DIR" ]] || [[ -z "$(ls -A "$CDX_DIR" 2>/dev/null)" ]]; then
+        echo -e "${YELLOW}No accounts found. Run ${BOLD}cdx add${YELLOW} to add one.${NC}"
+        return
+    fi
+
+    echo -e "${BOLD}Codex Accounts:${NC}"
+    echo ""
+    for account_dir in "$CDX_DIR"/*/; do
+        local email
+        email=$(basename "$account_dir")
+        if [[ "$email" == "$active" ]]; then
+            echo -e "  ${GREEN}● $email ${BOLD}(active)${NC}"
+        else
+            echo -e "  ○ $email"
+        fi
+    done
+    echo ""
+}
+
+cmd_use() {
+    local email="$1"
+    local account_dir="$CDX_DIR/$email"
+
+    if [[ ! -d "$account_dir" ]]; then
+        # Try partial match
+        local matches=()
+        for d in "$CDX_DIR"/*/; do
+            local name
+            name=$(basename "$d")
+            if [[ "$name" == *"$email"* ]]; then
+                matches+=("$name")
+            fi
+        done
+
+        if [[ ${#matches[@]} -eq 1 ]]; then
+            email="${matches[0]}"
+            account_dir="$CDX_DIR/$email"
+        elif [[ ${#matches[@]} -gt 1 ]]; then
+            echo -e "${YELLOW}Multiple matches:${NC}"
+            for m in "${matches[@]}"; do
+                echo "  - $m"
+            done
+            return 1
+        else
+            echo -e "${RED}Account not found: $email${NC}"
+            echo -e "Run ${BOLD}cdx list${NC} to see available accounts."
+            return 1
+        fi
+    fi
+
+    # Copy auth.json to ~/.codex/
+    mkdir -p "$(dirname "$CODEX_AUTH")"
+    cp "$account_dir/auth.json" "$CODEX_AUTH"
+    echo "$email" > "$CDX_ACTIVE"
+
+    echo -e "${GREEN}Switched to: ${BOLD}$email${NC}"
+    sync_pi "$account_dir/auth.json"
+}
+
+cmd_remove() {
+    local email="$1"
+    local account_dir="$CDX_DIR/$email"
+
+    if [[ ! -d "$account_dir" ]]; then
+        echo -e "${RED}Account not found: $email${NC}"
+        return 1
+    fi
+
+    rm -rf "$account_dir"
+
+    local active
+    active=$(get_active)
+    if [[ "$active" == "$email" ]]; then
+        rm -f "$CDX_ACTIVE"
+    fi
+
+    echo -e "${GREEN}Removed: ${BOLD}$email${NC}"
+}
+
+_usage_bar() {
+    # Usage: _usage_bar <used_percent> <label> <reset_info>
+    local used="$1" label="$2" reset_info="$3"
+    local remaining=$((100 - used))
+    local color
+    if [[ $remaining -le 10 ]]; then color="$RED"
+    elif [[ $remaining -le 40 ]]; then color="$YELLOW"
+    else color="$GREEN"; fi
+    local bar_width=20
+    local filled=$((bar_width * used / 100))
+    local empty=$((bar_width - filled))
+    local bar=$(printf '█%.0s' $(seq 1 $filled 2>/dev/null))$(printf '░%.0s' $(seq 1 $empty 2>/dev/null))
+    echo -e "    \033[2m${label}\033[0m  ${color}${bar} ${remaining}% left${NC}  \033[2m${reset_info}\033[0m"
+}
+
+_fmt_duration() {
+    local secs="$1"
+    if [[ $secs -ge 86400 ]]; then
+        local days=$((secs / 86400))
+        if [[ $days -ge 2 ]]; then echo "${days}d"
+        else echo "$((secs / 3600))h"; fi
+    elif [[ $secs -ge 3600 ]]; then
+        echo "$((secs / 3600))h $((secs % 3600 / 60))m"
+    elif [[ $secs -ge 60 ]]; then
+        echo "$((secs / 60))m"
+    else
+        echo "${secs}s"
+    fi
+}
+
+cmd_usage() {
+    # If the user has a personal `usage` wrapper, defer to it (it re-enters
+    # here with AI_USAGE_INTERNAL=1). Otherwise show usage directly.
+    if [[ "${AI_USAGE_INTERNAL:-}" != "1" ]] && command -v usage >/dev/null 2>&1; then
+        exec usage
+    fi
+    _usage_codex
+    _usage_claude
+    _usage_cursor
+}
+
+_usage_codex() {
+    if [[ ! -d "$CDX_DIR" ]] || [[ -z "$(ls -A "$CDX_DIR" 2>/dev/null)" ]]; then
+        return
+    fi
+
+    local active
+    active=$(get_active)
+
+    echo -e "${BOLD}Codex Usage:${NC}"
+    echo ""
+
+    for account_dir in "$CDX_DIR"/*/; do
+        local email
+        email=$(basename "$account_dir")
+        local auth_file="$account_dir/auth.json"
+        [[ -f "$auth_file" ]] || continue
+
+        local access_token
+        access_token=$(python3 -c "
+import json
+with open('$auth_file') as f:
+    d = json.load(f)
+print(d.get('tokens', {}).get('access_token', ''))
+" 2>/dev/null)
+
+        if [[ -z "$access_token" ]]; then
+            echo -e "  ${RED}✗ $email — no token${NC}\n"
+            continue
+        fi
+
+        local label="$email"
+        if [[ "$email" == "$active" ]]; then
+            label="$email ${GREEN}(active)${NC}"
+        fi
+
+        local response
+        response=$(curl -s --max-time 10 "https://chatgpt.com/backend-api/wham/usage" \
+            -H "Authorization: Bearer $access_token" 2>/dev/null)
+
+        if [[ -z "$response" ]]; then
+            echo -e "  ${RED}✗ $label — request failed${NC}\n"
+            continue
+        fi
+
+        python3 -c "
+import json, sys
+
+BOLD = '\033[1m'
+NC = '\033[0m'
+GREEN = '\033[0;32m'
+YELLOW = '\033[1;33m'
+RED = '\033[0;31m'
+DIM = '\033[2m'
+
+data = json.loads('''$response''')
+
+if 'error' in data:
+    code = data['error'].get('code', 'unknown')
+    msg = data['error'].get('message', 'unknown error')
+    print(f'  {RED}✗ $label — {code}: {msg}{NC}\n')
+    sys.exit(0)
+
+plan = data.get('plan_type', 'unknown')
+rl = data.get('rate_limit', {})
+
+def fmt_window(w, name):
+    used = w.get('used_percent', 0)
+    remaining = 100 - used
+    reset_secs = w.get('reset_after_seconds', 0)
+    window_secs = w.get('limit_window_seconds', 0)
+    if window_secs >= 86400: window_str = f'{window_secs // 86400}d'
+    elif window_secs >= 3600: window_str = f'{window_secs // 3600}h'
+    else: window_str = f'{window_secs // 60}m'
+    if reset_secs >= 86400:
+        d = reset_secs / 86400
+        reset_str = f'{d:.0f}d' if d >= 2 else f'{reset_secs // 3600}h'
+    elif reset_secs >= 3600: reset_str = f'{reset_secs // 3600}h {(reset_secs % 3600) // 60}m'
+    elif reset_secs >= 60: reset_str = f'{reset_secs // 60}m'
+    else: reset_str = f'{reset_secs}s'
+    color = RED if remaining <= 10 else (YELLOW if remaining <= 40 else GREEN)
+    bar_w = 20
+    filled = int(bar_w * used / 100)
+    bar = '█' * filled + '░' * (bar_w - filled)
+    return f'    {DIM}{name} ({window_str}){NC}  {color}{bar} {remaining:.0f}% left{NC}  {DIM}resets in {reset_str}{NC}'
+
+print(f'  {BOLD}$label{NC}  {DIM}({plan}){NC}')
+pw = rl.get('primary_window', {})
+sw = rl.get('secondary_window', {})
+if pw: print(fmt_window(pw, '5-hour '))
+if sw: print(fmt_window(sw, 'weekly '))
+print()
+" 2>/dev/null || echo -e "  ${RED}✗ $email — parse error${NC}\n"
+    done
+}
+
+_usage_claude() {
+    local creds
+    creds=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null)
+    [[ -n "$creds" ]] || return
+
+    local token sub_type
+    eval "$(echo "$creds" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+oauth = d.get('claudeAiOauth', {})
+print(f'token={chr(39)}{oauth.get(\"accessToken\", \"\")}{chr(39)}')
+print(f'sub_type={chr(39)}{oauth.get(\"subscriptionType\", \"unknown\")}{chr(39)}')
+" 2>/dev/null)"
+
+    [[ -n "$token" ]] || return
+
+    echo -e "${BOLD}Claude Usage:${NC}"
+    echo ""
+
+    # Get profile info
+    local profile
+    profile=$(curl -s --max-time 10 "https://api.anthropic.com/api/oauth/profile" \
+        -H "Authorization: Bearer $token" \
+        -H "anthropic-version: 2023-06-01" 2>/dev/null)
+
+    local email org_name
+    email=$(echo "$profile" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('account',{}).get('email',''))" 2>/dev/null)
+    org_name=$(echo "$profile" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('organization',{}).get('name',''))" 2>/dev/null)
+
+    local label="${email:-Claude Code}"
+    [[ -n "$org_name" ]] && label="$label / $org_name"
+
+    echo -e "  ${BOLD}${label}${NC}  \033[2m(${sub_type})\033[0m"
+
+    # Fetch usage from the OAuth usage endpoint (Bearer token, not an API key)
+    local usage_json http_code
+    usage_json=$(curl -s --max-time 15 -w "\n%{http_code}" \
+        "https://api.anthropic.com/api/oauth/usage" \
+        -H "Authorization: Bearer $token" \
+        -H "anthropic-beta: oauth-2025-04-20" \
+        -H "anthropic-version: 2023-06-01" 2>/dev/null)
+    http_code="${usage_json##*$'\n'}"
+    usage_json="${usage_json%$'\n'*}"
+
+    if [[ "$http_code" == "200" ]]; then
+        echo "$usage_json" | python3 -c "
+import json, sys
+from datetime import datetime, timezone
+
+BOLD = '\033[1m'
+NC = '\033[0m'
+GREEN = '\033[0;32m'
+YELLOW = '\033[1;33m'
+RED = '\033[0;31m'
+DIM = '\033[2m'
+
+d = json.load(sys.stdin)
+
+def fmt_reset(secs):
+    secs = max(0, int(secs))
+    if secs >= 86400:
+        days = secs / 86400
+        return f'{days:.0f}d' if days >= 2 else f'{secs // 3600}h'
+    if secs >= 3600: return f'{secs // 3600}h {(secs % 3600) // 60}m'
+    if secs >= 60: return f'{secs // 60}m'
+    return f'{secs}s'
+
+def secs_until(iso):
+    if not iso: return 0
+    try:
+        t = datetime.fromisoformat(iso)
+        return (t - datetime.now(timezone.utc)).total_seconds()
+    except Exception:
+        return 0
+
+def show(key, label):
+    w = d.get(key)
+    if not w or w.get('utilization') is None:
+        return False
+    used = float(w['utilization'])
+    remaining = max(0.0, 100 - used)
+    reset = secs_until(w.get('resets_at'))
+    color = RED if remaining <= 10 else (YELLOW if remaining <= 40 else GREEN)
+    bar_w = 20
+    filled = min(bar_w, int(bar_w * used / 100))
+    bar = '█' * filled + '░' * (bar_w - filled)
+    print(f'    {DIM}{label}{NC}  {color}{bar} {remaining:.0f}% left{NC}  {DIM}resets in {fmt_reset(reset)}{NC}')
+    return True
+
+shown = False
+shown |= show('five_hour',        'session  (5h)')
+shown |= show('seven_day',        'weekly   (7d)')
+shown |= show('seven_day_opus',   'opus     (7d)')
+shown |= show('seven_day_sonnet', 'sonnet   (7d)')
+
+if not shown:
+    print(f'    {GREEN}Within limits{NC}')
+" 2>/dev/null || echo -e "    ${GREEN}Within limits${NC}"
+    else
+        echo -e "    \033[2m(could not fetch usage — HTTP $http_code)\033[0m"
+    fi
+
+    echo ""
+}
+
+_usage_cursor() {
+    local cursor_db="$HOME/Library/Application Support/Cursor/User/globalStorage/state.vscdb"
+    [[ -f "$cursor_db" ]] || return
+
+    local cursor_token cursor_email
+    cursor_token=$(sqlite3 "$cursor_db" "SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken'" 2>/dev/null)
+    cursor_email=$(sqlite3 "$cursor_db" "SELECT value FROM ItemTable WHERE key='cursorAuth/cachedEmail'" 2>/dev/null)
+    [[ -n "$cursor_token" ]] || return
+
+    echo -e "${BOLD}Cursor Usage:${NC}"
+    echo ""
+
+    # Get plan info
+    local plan_info
+    plan_info=$(curl -s --max-time 10 "https://api2.cursor.sh/auth/full_stripe_profile" \
+        -H "Authorization: Bearer $cursor_token" 2>/dev/null)
+
+    local plan_type
+    plan_type=$(echo "$plan_info" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('membershipType','unknown'))" 2>/dev/null || echo "unknown")
+
+    echo -e "  ${BOLD}${cursor_email:-Cursor}${NC}  \033[2m(${plan_type})\033[0m"
+
+    # Get usage
+    local usage
+    usage=$(curl -s --max-time 10 "https://api2.cursor.sh/auth/usage" \
+        -H "Authorization: Bearer $cursor_token" 2>/dev/null)
+
+    python3 -c "
+import json, sys
+from datetime import datetime, timezone
+
+BOLD = '\033[1m'
+NC = '\033[0m'
+GREEN = '\033[0;32m'
+YELLOW = '\033[1;33m'
+RED = '\033[0;31m'
+DIM = '\033[2m'
+
+data = json.loads('''$usage''')
+start = data.get('startOfMonth', '')
+gpt4 = data.get('gpt-4', {})
+requests = gpt4.get('numRequests', 0)
+max_requests = gpt4.get('maxRequestUsage')
+
+# Calculate days until reset (monthly cycle)
+reset_str = ''
+if start:
+    try:
+        start_dt = datetime.fromisoformat(start.replace('Z', '+00:00'))
+        # Add ~30 days for next reset
+        y, m = start_dt.year, start_dt.month + 1
+        if m > 12: y, m = y + 1, 1
+        next_reset = start_dt.replace(year=y, month=m)
+        now = datetime.now(timezone.utc)
+        delta = next_reset - now
+        days_left = max(0, delta.days)
+        if days_left > 1:
+            reset_str = f'{days_left}d'
+        else:
+            hours_left = max(0, int(delta.total_seconds() / 3600))
+            reset_str = f'{hours_left}h'
+    except:
+        pass
+
+if max_requests and max_requests > 0:
+    used_pct = int(requests / max_requests * 100)
+    remaining = 100 - used_pct
+    color = RED if remaining <= 10 else (YELLOW if remaining <= 40 else GREEN)
+    bar_w = 20
+    filled = int(bar_w * used_pct / 100)
+    bar = '█' * filled + '░' * (bar_w - filled)
+    label = f'premium ({requests}/{max_requests})'
+    reset_part = f'  {DIM}resets in {reset_str}{NC}' if reset_str else ''
+    print(f'    {DIM}{label}{NC}  {color}{bar} {remaining}% left{NC}{reset_part}')
+else:
+    reset_part = f'  {DIM}resets in {reset_str}{NC}' if reset_str else ''
+    bar = '░' * 20
+    print(f'    {DIM}premium{NC}  {GREEN}{bar} 100% left{NC}  {DIM}{requests} used{NC}{reset_part}')
+" 2>/dev/null || echo -e "    \033[2m(could not parse usage)\033[0m"
+    echo ""
+}
+
+cmd_relogin() {
+    local email="${1:-}"
+
+    if [[ -z "$email" ]]; then
+        email=$(get_active)
+        if [[ -z "$email" ]]; then
+            echo -e "${RED}Usage: cdx relogin <email> (or set an active account)${NC}"
+            exit 1
+        fi
+        echo -e "${CYAN}Re-logging in active account: ${BOLD}$email${NC}"
+    fi
+
+    local account_dir="$CDX_DIR/$email"
+    if [[ ! -d "$account_dir" ]]; then
+        echo -e "${RED}Account not found: $email${NC}"
+        echo -e "Run ${BOLD}cdx list${NC} to see available accounts."
+        exit 1
+    fi
+
+    if [[ -f "$CODEX_AUTH" ]]; then
+        rm "$CODEX_AUTH"
+    fi
+
+    echo -e "${CYAN}Starting Codex login for ${BOLD}$email${CYAN}...${NC}"
+    codex login
+
+    if [[ ! -f "$CODEX_AUTH" ]]; then
+        echo -e "${RED}Login failed — no auth.json found.${NC}"
+        exit 1
+    fi
+
+    cp "$CODEX_AUTH" "$account_dir/auth.json"
+    chmod 600 "$account_dir/auth.json"
+
+    echo "$email" > "$CDX_ACTIVE"
+    echo -e "${GREEN}Refreshed: ${BOLD}$email${NC}"
+}
+
+# --- optimizer integration (cdx-optimizer) ---------------------------------
+
+# Copy an account's auth.json into place and mark it active (no output).
+activate_account() {
+    local email="$1"
+    local auth="$CDX_DIR/$email/auth.json"
+    [[ -f "$auth" ]] || return 1
+    mkdir -p "$(dirname "$CODEX_AUTH")"
+    cp "$auth" "$CODEX_AUTH"
+    echo "$email" > "$CDX_ACTIVE"
+}
+
+# Before launching codex: ask the optimizer for the best account. On any
+# failure/timeout, fall back silently to the current active account.
+optimize_before_launch() {
+    [[ "${CDX_NO_OPT:-}" == "1" ]] && return 0
+    [[ -x "$CDX_OPTIMIZER" ]] || return 0
+    local picked winner reason
+    picked=$("$CDX_OPTIMIZER" pick --tsv 2>/dev/null) || return 0
+    winner="${picked%%$'\t'*}"
+    reason="${picked#*$'\t'}"
+    [[ -n "$winner" ]] || return 0
+    local active
+    active=$(get_active)
+    if [[ "$winner" != "$active" ]]; then
+        activate_account "$winner" || return 0
+        echo -e "${CYAN}cdx: using ${BOLD}${winner}${NC}${CYAN} (${reason})${NC}" >&2
+    fi
+    return 0
+}
+
+# Copy active account auth into place, run optimizer, exec codex.
+launch_codex() {
+    optimize_before_launch
+    local active account_dir
+    active=$(get_active)
+    if [[ -n "$active" ]]; then
+        account_dir="$CDX_DIR/$active"
+        if [[ -f "$account_dir/auth.json" ]]; then
+            mkdir -p "$(dirname "$CODEX_AUTH")"
+            cp "$account_dir/auth.json" "$CODEX_AUTH"
+        fi
+    fi
+    exec codex $CODEX_FLAGS "$@"
+}
+
+cmd_best() {
+    if [[ ! -x "$CDX_OPTIMIZER" ]]; then
+        echo -e "${RED}cdx-optimizer not found (looked at: $CDX_OPTIMIZER)${NC}"
+        exit 1
+    fi
+    local winner
+    winner=$("$CDX_OPTIMIZER" pick) || {
+        echo -e "${RED}Optimizer failed — keeping current account.${NC}"
+        exit 1
+    }
+    cmd_use "$winner"
+}
+
+# --------------------------------------------------------------------------
+
+cmd_help() {
+    echo -e "${BOLD}cdx${NC} — Codex multi-account manager"
+    echo ""
+    echo -e "  ${BOLD}cdx${NC}              Launch codex with best account (auto-optimized)"
+    echo -e "  ${BOLD}cdx add${NC}          Log in and store a new account"
+    echo -e "  ${BOLD}cdx relogin [email]${NC} Refresh token for existing account"
+    echo -e "  ${BOLD}cdx list${NC}         List all stored accounts"
+    echo -e "  ${BOLD}cdx use <email>${NC}  Switch active account"
+    echo -e "  ${BOLD}cdx remove <email>${NC} Remove a stored account"
+    echo -e "  ${BOLD}cdx usage${NC}        Show rate limit usage for all accounts"
+    echo -e "  ${BOLD}cdx best${NC}         Switch to the optimizer's best account"
+    echo -e "  ${BOLD}cdx rank${NC}         Ranked usage/credit status for all accounts"
+    echo -e "  ${BOLD}cdx redeem [email]${NC} Redeem a rate-limit reset credit"
+    echo -e "  ${BOLD}cdx --no-opt ...${NC} Skip optimization (also: CDX_NO_OPT=1)"
+    echo -e "  ${BOLD}cdx help${NC}         Show this help"
+}
+
+# Main
+if [[ "${1:-}" == "--no-opt" ]]; then
+    export CDX_NO_OPT=1
+    shift
+fi
+
+case "${1:-}" in
+    add)
+        cmd_add
+        ;;
+    list|ls)
+        cmd_list
+        ;;
+    use)
+        if [[ -z "${2:-}" ]]; then
+            echo -e "${RED}Usage: cdx use <email>${NC}"
+            exit 1
+        fi
+        cmd_use "$2"
+        ;;
+    remove|rm)
+        if [[ -z "${2:-}" ]]; then
+            echo -e "${RED}Usage: cdx remove <email>${NC}"
+            exit 1
+        fi
+        cmd_remove "$2"
+        ;;
+    relogin)
+        cmd_relogin "${2:-}"
+        ;;
+    usage)
+        cmd_usage
+        ;;
+    best)
+        cmd_best
+        ;;
+    rank|status-all)
+        exec "$CDX_OPTIMIZER" status
+        ;;
+    redeem)
+        exec "$CDX_OPTIMIZER" redeem "${@:2}"
+        ;;
+    help|--help|-h)
+        cmd_help
+        ;;
+    "")
+        # No args — pick best account, then launch codex with bypass flags
+        launch_codex
+        ;;
+    *)
+        # Pass through to codex with bypass flags (e.g., cdx "fix the bug")
+        launch_codex "$@"
+        ;;
+esac
